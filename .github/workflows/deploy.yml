@@ -32,16 +32,34 @@ jobs:
 
       - name: Checkout source scripts
         env:
-          CLOUDFLARE: ${{ secrets.CLOUDFLARE }}
-          SHADOW: ${{ secrets.SHADOW }}
           GH_TOKEN: ${{ secrets.SOURCE_REPOS_TOKEN }}
           GIT_TERMINAL_PROMPT: "0"
         run: |
           set -euo pipefail
 
           gh auth setup-git --hostname github.com
-          git clone --quiet --depth 1 "$CLOUDFLARE" source-1 >/dev/null 2>&1
-          git clone --quiet --depth 1 "$SHADOW" source-2 >/dev/null 2>&1
+          mkdir -p sources
+
+          repository_list="$(mktemp)"
+          trap 'rm -f "$repository_list"' EXIT
+
+          gh api \
+            --paginate \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            "/orgs/${GITHUB_REPOSITORY_OWNER}/repos?type=all&per_page=100" \
+            --jq '.[].full_name' > "$repository_list"
+
+          if [[ ! -s "$repository_list" ]]; then
+            echo "::error::No repositories found for ${GITHUB_REPOSITORY_OWNER}."
+            exit 1
+          fi
+
+          echo "Found $(wc -l < "$repository_list" | tr -d ' ') repositories in ${GITHUB_REPOSITORY_OWNER}."
+
+          while IFS= read -r repository; do
+            gh repo clone "$repository" "sources/${repository##*/}" -- --quiet --depth 1
+          done < "$repository_list"
 
       - run: npm install --global vercel@latest
 
@@ -51,7 +69,14 @@ jobs:
 
           rm -rf .vercel/output
           mkdir -p .vercel/output/static
-          cp -p source-1/*.sh source-2/*.sh .vercel/output/static/
+
+          shopt -s nullglob dotglob
+          scripts=(sources/*/*.sh)
+          if ((${#scripts[@]} == 0)); then
+            echo "::error::No root-level shell scripts found in the organization repositories."
+            exit 1
+          fi
+          cp -p "${scripts[@]}" .vercel/output/static/
 
           for f in .vercel/output/static/*.sh; do printf '%s\n' "${f##*/}"; done | jq -R . | jq -s '{
             version: 3,
