@@ -4,6 +4,7 @@ env:
   VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
   VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
   VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+  VERCEL_CLI_VERSION: "68.9.0"
 
 on:
   workflow_dispatch:
@@ -61,14 +62,35 @@ jobs:
             gh repo clone "$repository" "sources/${repository##*/}" -- --quiet --depth 1
           done < "$repository_list"
 
-      - run: npm install --global vercel@latest
+      - name: Install Vercel CLI
+        run: npm install --global "vercel@${VERCEL_CLI_VERSION}"
 
-      - name: Build for Vercel
+      - name: Assemble static site
+        id: site
         run: |
           set -euo pipefail
 
-          rm -rf .vercel/output
-          mkdir -p .vercel/output/static
+          site_dir="${RUNNER_TEMP}/scripts-site"
+          public_dir="${site_dir}/public"
+          mkdir -p "$public_dir"
+          jq -n '{
+            "$schema": "https://openapi.vercel.sh/vercel.json",
+            buildCommand: null,
+            framework: null,
+            installCommand: null,
+            outputDirectory: "public",
+            headers: [
+              {
+                source: "/(.*)",
+                headers: [
+                  {
+                    key: "Content-Type",
+                    value: "text/plain; charset=utf-8"
+                  }
+                ]
+              }
+            ]
+          }' > "$site_dir/vercel.json"
 
           shopt -s nullglob dotglob
           scripts=(sources/*/*.sh)
@@ -76,22 +98,105 @@ jobs:
             echo "::error::No root-level shell scripts found in the organization repositories."
             exit 1
           fi
-          cp -p "${scripts[@]}" .vercel/output/static/
 
-          for f in .vercel/output/static/*.sh; do printf '%s\n' "${f##*/}"; done | jq -R . | jq -s '{
-            version: 3,
-            routes: [
-              { handle: "filesystem" },
-              { src: "/([^/.]+)", dest: "/$1.sh" }
-            ],
-            overrides: (map({
-              key: .,
-              value: { contentType: "text/plain; charset=utf-8" }
-            }) | from_entries)
-          }' > .vercel/output/config.json
+          for source in "${scripts[@]}"; do
+            filename="${source##*/}"
+            destination="${public_dir}/${filename}"
+            extensionless="${destination%.sh}"
 
-          echo "Prepared $(ls -1 .vercel/output/static | wc -l) files:"
-          jq -c '{version, routes, overrides: (.overrides | length)}' .vercel/output/config.json
+            if [[ -e "$destination" || -e "$extensionless" ]]; then
+              echo "::error::Duplicate script basename: ${filename}"
+              exit 1
+            fi
 
-      - name: Deploy Project Artifacts to Vercel
-        run: vercel deploy --prebuilt --prod --token "$VERCEL_TOKEN"
+            cp -p -- "$source" "$destination"
+            cp -p -- "$source" "$extensionless"
+          done
+
+          echo "path=${site_dir}" >> "$GITHUB_OUTPUT"
+          echo "Prepared ${#scripts[@]} scripts as $(find "$public_dir" -type f | wc -l | tr -d ' ') static assets."
+
+      - name: Deploy unpromoted production candidate
+        id: deploy
+        env:
+          SITE_DIR: ${{ steps.site.outputs.path }}
+        run: |
+          set -euo pipefail
+
+          deployment_url="$(
+            vercel deploy "$SITE_DIR" \
+              --archive tgz \
+              --prod \
+              --project "$VERCEL_PROJECT_ID" \
+              --skip-domain \
+              --token "$VERCEL_TOKEN" \
+              --yes
+          )"
+
+          if [[ "$deployment_url" != https://*.vercel.app ]]; then
+            echo "::error::Unexpected deployment URL: ${deployment_url}"
+            exit 1
+          fi
+
+          echo "url=${deployment_url}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify every candidate asset
+        env:
+          DEPLOYMENT_URL: ${{ steps.deploy.outputs.url }}
+          SITE_DIR: ${{ steps.site.outputs.path }}
+        run: |
+          set -euo pipefail
+
+          response_file="$(mktemp)"
+          trap 'rm -f "$response_file"' EXIT
+
+          for asset in "$SITE_DIR"/public/*; do
+            path="/${asset##*/}"
+            vercel curl "$path" \
+              --deployment "$DEPLOYMENT_URL" \
+              --token "$VERCEL_TOKEN" \
+              --yes \
+              -- \
+              --fail \
+              --retry 3 \
+              --retry-all-errors \
+              --silent \
+              --show-error \
+              --output "$response_file"
+
+            if ! cmp --silent -- "$asset" "$response_file"; then
+              echo "::error::Candidate content mismatch: ${path}"
+              exit 1
+            fi
+          done
+
+      - name: Promote verified deployment
+        env:
+          DEPLOYMENT_URL: ${{ steps.deploy.outputs.url }}
+        run: vercel promote "$DEPLOYMENT_URL" --token "$VERCEL_TOKEN" --yes
+
+      - name: Verify production domain
+        env:
+          SITE_DIR: ${{ steps.site.outputs.path }}
+        run: |
+          set -euo pipefail
+
+          response_file="$(mktemp)"
+          trap 'rm -f "$response_file"' EXIT
+
+          for asset in "$SITE_DIR"/public/*; do
+            path="/${asset##*/}"
+            curl "https://scripts.m0nius.com${path}" \
+              --fail \
+              --retry 6 \
+              --retry-all-errors \
+              --retry-delay 2 \
+              --silent \
+              --show-error \
+              --output "$response_file"
+
+            if ! cmp --silent -- "$asset" "$response_file"; then
+              echo "::error::Production content mismatch: ${path}"
+              exit 1
+            fi
+          done
