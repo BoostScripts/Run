@@ -65,52 +65,43 @@ jobs:
       - name: Install Vercel CLI
         run: npm install --global "vercel@${VERCEL_CLI_VERSION}"
 
-      - name: Disable competing Vercel Git deployments
+      - name: Disconnect competing Vercel Git integration
         run: |
           set -euo pipefail
 
           project_state="$(mktemp)"
-          update_response="$(mktemp)"
-          trap 'rm -f "$project_state" "$update_response"' EXIT
+          trap 'rm -f "$project_state"' EXIT
           endpoint="https://api.vercel.com/v9/projects/${VERCEL_PROJECT_ID}?teamId=${VERCEL_ORG_ID}"
 
-          status="$(
+          read_project() {
             curl "$endpoint" \
               --header "Authorization: Bearer ${VERCEL_TOKEN}" \
               --output "$project_state" \
               --silent \
               --show-error \
               --write-out '%{http_code}'
-          )"
+          }
+
+          status="$(read_project)"
           if [[ "$status" != "200" ]]; then
             echo "::error::Could not read the Vercel project (HTTP ${status})."
             exit 1
           fi
 
-          git_options="$(
-            jq -c '(.gitProviderOptions // {}) | .createDeployments = "disabled"' "$project_state"
-          )"
-          payload="$(
-            jq -n --argjson git_options "$git_options" '{gitProviderOptions: $git_options}'
-          )"
-          status="$(
-            curl "$endpoint" \
-              --request PATCH \
-              --header "Authorization: Bearer ${VERCEL_TOKEN}" \
-              --header "Content-Type: application/json" \
-              --data "$payload" \
-              --output "$update_response" \
-              --silent \
-              --show-error \
-              --write-out '%{http_code}'
-          )"
-          if [[ "$status" != "200" ]]; then
-            echo "::error::Could not disable Vercel Git deployments (HTTP ${status})."
-            exit 1
+          if jq -e '.link != null' "$project_state" >/dev/null; then
+            vercel git disconnect \
+              --project "$VERCEL_PROJECT_ID" \
+              --token "$VERCEL_TOKEN" \
+              --yes
           fi
 
-          if ! jq -e '.gitProviderOptions.createDeployments == "disabled"' "$update_response" >/dev/null; then
-            echo "::error::Vercel did not persist createDeployments=disabled."
+          status="$(read_project)"
+          if [[ "$status" != "200" ]]; then
+            echo "::error::Could not verify the Vercel project (HTTP ${status})."
+            exit 1
+          fi
+          if ! jq -e '(.link // null) == null' "$project_state" >/dev/null; then
+            echo "::error::Vercel Git integration is still connected."
             exit 1
           fi
 
