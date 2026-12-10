@@ -73,6 +73,7 @@ jobs:
           site_dir="${RUNNER_TEMP}/scripts-site"
           public_dir="${site_dir}/public"
           mkdir -p "$public_dir"
+          printf 'ready\n' > "$public_dir/index.html"
 
           shopt -s nullglob dotglob
           scripts=(sources/*/*.sh)
@@ -138,6 +139,7 @@ jobs:
               --project "$VERCEL_PROJECT_ID" \
               --skip-domain \
               --token "$VERCEL_TOKEN" \
+              --verify \
               --yes
           )"
 
@@ -169,7 +171,6 @@ jobs:
                 --yes \
                 -- \
                 --fail \
-                --location \
                 --retry 3 \
                 --retry-all-errors \
                 --silent \
