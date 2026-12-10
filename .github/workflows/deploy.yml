@@ -4,6 +4,7 @@ env:
   VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
   VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
   VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+  VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
   VERCEL_CLI_VERSION: "68.9.0"
 
 on:
@@ -65,6 +66,98 @@ jobs:
       - name: Install Vercel CLI
         run: npm install --global "vercel@${VERCEL_CLI_VERSION}"
 
+      - name: Ensure candidate verification access
+        run: |
+          set -euo pipefail
+
+          response_file="$(mktemp)"
+          trap 'rm -f "$response_file"' EXIT
+          endpoint="https://api.vercel.com/v1/projects/${VERCEL_PROJECT_ID}/protection-bypass?teamId=${VERCEL_ORG_ID}"
+          note="GitHub Actions deployment verification"
+
+          generate_payload="$(
+            jq -n \
+              --arg secret "$VERCEL_AUTOMATION_BYPASS_SECRET" \
+              --arg note "$note" \
+              '{generate: {secret: $secret, note: $note}}'
+          )"
+          status="$(
+            curl "$endpoint" \
+              --request PATCH \
+              --header "Authorization: Bearer ${VERCEL_TOKEN}" \
+              --header "Content-Type: application/json" \
+              --data "$generate_payload" \
+              --output "$response_file" \
+              --silent \
+              --show-error \
+              --write-out '%{http_code}'
+          )"
+
+          if [[ "$status" != "200" ]]; then
+            update_payload="$(
+              jq -n \
+                --arg secret "$VERCEL_AUTOMATION_BYPASS_SECRET" \
+                --arg note "$note" \
+                '{update: {secret: $secret, isEnvVar: true, note: $note}}'
+            )"
+            status="$(
+              curl "$endpoint" \
+                --request PATCH \
+                --header "Authorization: Bearer ${VERCEL_TOKEN}" \
+                --header "Content-Type: application/json" \
+                --data "$update_payload" \
+                --output "$response_file" \
+                --silent \
+                --show-error \
+                --write-out '%{http_code}'
+            )"
+          fi
+
+          if [[ "$status" != "200" ]]; then
+            echo "::error::Could not configure Vercel's automation bypass (HTTP ${status})."
+            exit 1
+          fi
+
+      - name: Compare historical deployment outputs
+        run: |
+          set -euo pipefail
+
+          shopt -s nullglob
+          matches=(sources/*/new-dev-swap.sh)
+          if ((${#matches[@]} != 1)); then
+            echo "::error::Expected one new-dev-swap.sh control file, found ${#matches[@]}."
+            exit 1
+          fi
+
+          response_file="$(mktemp)"
+          trap 'rm -f "$response_file"' EXIT
+          expected_sha="$(sha256sum "${matches[0]}" | cut -d ' ' -f 1)"
+
+          controls=(
+            "known-good=https://run-13tqmaopr-mon-ius-projects.vercel.app"
+            "second-29-file=https://run-b9w2q3tvp-mon-ius-projects.vercel.app"
+            "30-file=https://run-7iqze1dnp-mon-ius-projects.vercel.app"
+          )
+          for control in "${controls[@]}"; do
+            label="${control%%=*}"
+            url="${control#*=}/new-dev-swap.sh"
+            status="$(
+              curl "$url" \
+                --header "x-vercel-protection-bypass: ${VERCEL_AUTOMATION_BYPASS_SECRET}" \
+                --output "$response_file" \
+                --silent \
+                --show-error \
+                --write-out '%{http_code}'
+            )"
+            actual_sha="$(sha256sum "$response_file" | cut -d ' ' -f 1)"
+            if [[ "$status" == "200" && "$actual_sha" == "$expected_sha" ]]; then
+              result="match"
+            else
+              result="mismatch"
+            fi
+            echo "${label}: HTTP ${status}, ${result}, $(wc -c < "$response_file" | tr -d ' ') bytes"
+          done
+
       - name: Assemble static site
         id: site
         run: |
@@ -73,7 +166,6 @@ jobs:
           site_dir="${RUNNER_TEMP}/scripts-site"
           public_dir="${site_dir}/public"
           mkdir -p "$public_dir"
-          printf 'ready\n' > "$public_dir/index.html"
 
           shopt -s nullglob dotglob
           scripts=(sources/*/*.sh)
@@ -139,7 +231,6 @@ jobs:
               --project "$VERCEL_PROJECT_ID" \
               --skip-domain \
               --token "$VERCEL_TOKEN" \
-              --verify \
               --yes
           )"
 
@@ -165,12 +256,9 @@ jobs:
             local path="$2"
             local http_code
             http_code="$(
-              vercel curl "$path" \
-                --deployment "$DEPLOYMENT_URL" \
-                --token "$VERCEL_TOKEN" \
-                --yes \
-                -- \
+              curl "${DEPLOYMENT_URL}${path}" \
                 --fail \
+                --header "x-vercel-protection-bypass: ${VERCEL_AUTOMATION_BYPASS_SECRET}" \
                 --retry 3 \
                 --retry-all-errors \
                 --silent \
