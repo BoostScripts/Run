@@ -73,7 +73,29 @@ jobs:
           site_dir="${RUNNER_TEMP}/scripts-site"
           public_dir="${site_dir}/public"
           mkdir -p "$public_dir"
-          jq -n '{
+
+          shopt -s nullglob dotglob
+          scripts=(sources/*/*.sh)
+          if ((${#scripts[@]} == 0)); then
+            echo "::error::No root-level shell scripts found in the organization repositories."
+            exit 1
+          fi
+
+          for source in "${scripts[@]}"; do
+            filename="${source##*/}"
+            destination="${public_dir}/${filename}"
+
+            if [[ -e "$destination" ]]; then
+              echo "::error::Duplicate script basename: ${filename}"
+              exit 1
+            fi
+
+            cp -p -- "$source" "$destination"
+          done
+
+          script_names=("${scripts[@]##*/}")
+          script_names=("${script_names[@]%.sh}")
+          jq -n --args '{
             "$schema": "https://openapi.vercel.sh/vercel.json",
             buildCommand: null,
             framework: null,
@@ -89,32 +111,18 @@ jobs:
                   }
                 ]
               }
+            ],
+            rewrites: [
+              $ARGS.positional[] as $script |
+              {
+                source: ("/" + $script),
+                destination: ("/" + $script + ".sh")
+              }
             ]
-          }' > "$site_dir/vercel.json"
-
-          shopt -s nullglob dotglob
-          scripts=(sources/*/*.sh)
-          if ((${#scripts[@]} == 0)); then
-            echo "::error::No root-level shell scripts found in the organization repositories."
-            exit 1
-          fi
-
-          for source in "${scripts[@]}"; do
-            filename="${source##*/}"
-            destination="${public_dir}/${filename}"
-            extensionless="${destination%.sh}"
-
-            if [[ -e "$destination" || -e "$extensionless" ]]; then
-              echo "::error::Duplicate script basename: ${filename}"
-              exit 1
-            fi
-
-            cp -p -- "$source" "$destination"
-            cp -p -- "$source" "$extensionless"
-          done
+          }' "${script_names[@]}" > "$site_dir/vercel.json"
 
           echo "path=${site_dir}" >> "$GITHUB_OUTPUT"
-          echo "Prepared ${#scripts[@]} scripts as $(find "$public_dir" -type f | wc -l | tr -d ' ') static assets."
+          echo "Prepared ${#scripts[@]} static scripts and extensionless rewrites."
 
       - name: Deploy unpromoted production candidate
         id: deploy
@@ -150,14 +158,16 @@ jobs:
           response_file="$(mktemp)"
           trap 'rm -f "$response_file"' EXIT
 
-          for asset in "$SITE_DIR"/public/*; do
-            path="/${asset##*/}"
+          verify_path() {
+            local asset="$1"
+            local path="$2"
             vercel curl "$path" \
               --deployment "$DEPLOYMENT_URL" \
               --token "$VERCEL_TOKEN" \
               --yes \
               -- \
               --fail \
+              --location \
               --retry 3 \
               --retry-all-errors \
               --silent \
@@ -168,6 +178,12 @@ jobs:
               echo "::error::Candidate content mismatch: ${path}"
               exit 1
             fi
+          }
+
+          for asset in "$SITE_DIR"/public/*.sh; do
+            filename="${asset##*/}"
+            verify_path "$asset" "/${filename}"
+            verify_path "$asset" "/${filename%.sh}"
           done
 
       - name: Promote verified deployment
@@ -184,10 +200,12 @@ jobs:
           response_file="$(mktemp)"
           trap 'rm -f "$response_file"' EXIT
 
-          for asset in "$SITE_DIR"/public/*; do
-            path="/${asset##*/}"
+          verify_path() {
+            local asset="$1"
+            local path="$2"
             curl "https://scripts.m0nius.com${path}" \
               --fail \
+              --location \
               --retry 6 \
               --retry-all-errors \
               --retry-delay 2 \
@@ -199,4 +217,10 @@ jobs:
               echo "::error::Production content mismatch: ${path}"
               exit 1
             fi
+          }
+
+          for asset in "$SITE_DIR"/public/*.sh; do
+            filename="${asset##*/}"
+            verify_path "$asset" "/${filename}"
+            verify_path "$asset" "/${filename%.sh}"
           done
