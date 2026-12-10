@@ -89,10 +89,19 @@ jobs:
           fi
 
           if jq -e '.link != null' "$project_state" >/dev/null; then
-            vercel git disconnect \
-              --project "$VERCEL_PROJECT_ID" \
-              --token "$VERCEL_TOKEN" \
-              --yes
+            status="$(
+              curl "https://api.vercel.com/v9/projects/${VERCEL_PROJECT_ID}/link?teamId=${VERCEL_ORG_ID}" \
+                --request DELETE \
+                --header "Authorization: Bearer ${VERCEL_TOKEN}" \
+                --output /dev/null \
+                --silent \
+                --show-error \
+                --write-out '%{http_code}'
+            )"
+            if [[ "$status" != "200" && "$status" != "204" ]]; then
+              echo "::error::Could not disconnect Vercel Git integration (HTTP ${status})."
+              exit 1
+            fi
           fi
 
           status="$(read_project)"
