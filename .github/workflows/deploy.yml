@@ -161,20 +161,31 @@ jobs:
           verify_path() {
             local asset="$1"
             local path="$2"
-            vercel curl "$path" \
-              --deployment "$DEPLOYMENT_URL" \
-              --token "$VERCEL_TOKEN" \
-              --yes \
-              -- \
-              --fail \
-              --location \
-              --retry 3 \
-              --retry-all-errors \
-              --silent \
-              --show-error \
-              --output "$response_file"
+            local http_code
+            http_code="$(
+              vercel curl "$path" \
+                --deployment "$DEPLOYMENT_URL" \
+                --token "$VERCEL_TOKEN" \
+                --yes \
+                -- \
+                --fail \
+                --location \
+                --retry 3 \
+                --retry-all-errors \
+                --silent \
+                --show-error \
+                --output "$response_file" \
+                --write-out '%{http_code}'
+            )"
+
+            if [[ "$http_code" != "200" ]]; then
+              echo "::error::Candidate returned HTTP ${http_code}: ${path}"
+              exit 1
+            fi
 
             if ! cmp --silent -- "$asset" "$response_file"; then
+              echo "Expected: $(wc -c < "$asset" | tr -d ' ') bytes, $(sha256sum "$asset" | cut -d ' ' -f 1)"
+              echo "Received: $(wc -c < "$response_file" | tr -d ' ') bytes, $(sha256sum "$response_file" | cut -d ' ' -f 1)"
               echo "::error::Candidate content mismatch: ${path}"
               exit 1
             fi
