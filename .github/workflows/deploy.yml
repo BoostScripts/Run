@@ -65,6 +65,55 @@ jobs:
       - name: Install Vercel CLI
         run: npm install --global "vercel@${VERCEL_CLI_VERSION}"
 
+      - name: Disable competing Vercel Git deployments
+        run: |
+          set -euo pipefail
+
+          project_state="$(mktemp)"
+          update_response="$(mktemp)"
+          trap 'rm -f "$project_state" "$update_response"' EXIT
+          endpoint="https://api.vercel.com/v9/projects/${VERCEL_PROJECT_ID}?teamId=${VERCEL_ORG_ID}"
+
+          status="$(
+            curl "$endpoint" \
+              --header "Authorization: Bearer ${VERCEL_TOKEN}" \
+              --output "$project_state" \
+              --silent \
+              --show-error \
+              --write-out '%{http_code}'
+          )"
+          if [[ "$status" != "200" ]]; then
+            echo "::error::Could not read the Vercel project (HTTP ${status})."
+            exit 1
+          fi
+
+          git_options="$(
+            jq -c '(.gitProviderOptions // {}) | .createDeployments = "disabled"' "$project_state"
+          )"
+          payload="$(
+            jq -n --argjson git_options "$git_options" '{gitProviderOptions: $git_options}'
+          )"
+          status="$(
+            curl "$endpoint" \
+              --request PATCH \
+              --header "Authorization: Bearer ${VERCEL_TOKEN}" \
+              --header "Content-Type: application/json" \
+              --data "$payload" \
+              --output "$update_response" \
+              --silent \
+              --show-error \
+              --write-out '%{http_code}'
+          )"
+          if [[ "$status" != "200" ]]; then
+            echo "::error::Could not disable Vercel Git deployments (HTTP ${status})."
+            exit 1
+          fi
+
+          if ! jq -e '.gitProviderOptions.createDeployments == "disabled"' "$update_response" >/dev/null; then
+            echo "::error::Vercel did not persist createDeployments=disabled."
+            exit 1
+          fi
+
       - name: Ensure candidate verification access
         env:
           VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
